@@ -1,0 +1,24 @@
+# Secrets / runtime data
+.env
+.env.*
+!.env.example
+*.bak
+*.bak-*
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+model-catalog.json
+context_length_cache.yaml
+cookies.txt
+/tmp/
+opencode.json
+config.json
+
+# Local tooling
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+Thumbs.db

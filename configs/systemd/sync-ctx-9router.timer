@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic sync of OpenCode context windows into 9router
+Requires=sync-ctx-9router.service
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+Persistent=true
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

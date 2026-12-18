@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync OpenCode context windows into 9router model catalog
+After=network-online.target 9router.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=adit
+Group=adit
+Environment=HOME=/home/adit
+Environment=ROUTER_HOME=/home/adit/.9router
+EnvironmentFile=-/etc/default/sync-ctx-9router
+ExecStart=/usr/bin/python3 /usr/local/lib/9router/sync-ctx-9router.py

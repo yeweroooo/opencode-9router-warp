@@ -1,0 +1,13 @@
+[Unit]
+Description=warp-pool host-native Cloudflare WARP proxy pool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/warp-pool loop
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

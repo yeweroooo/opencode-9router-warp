@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# warp-pool — pool proxy Cloudflare WARP TANPA docker
+#
+# Arsitektur:
+#   N netns (warp-pool-n1..N), masing-masing:
+#     - warp-svc (full tunnel "warp") di mount-namespace terpisah
+#       (state/run/log bind-mount dari /var/lib/warp-pool/nodeN/)
+#     - mini-proxy.py (HTTP proxy) listen di 172.19.N.2:8888
+#       -> traffic keluar via WARP tunnel node (egress v4 + v6)
+#   Host:
+#     - veth per node (172.19.N.1 <-> 172.19.N.2) + MASQUERADE
+#     - ip rule + mangle mark agar traffic pool TIDAK ikut tertangkap
+#       full-tunnel WARP host (WARP host pakai routing rule fwmark 0x100cf)
+#
+# Full rotate: per node, disconnect -> registration delete -> registration new
+# -> connect. Staggered antar node. Backup state sebelum delete; restore
+# kalau register gagal (limit re-register harian).
+#
+# Subcommand: setup | status | rotate [N] | loop | stop
+set -u
+
+POOL_DIR=${POOL_DIR:-/var/lib/warp-pool}
+CONF=$POOL_DIR/pool.conf
+[ -f "$CONF" ] && . "$CONF"
+NODES=${NODES:-3}
+ROTATE_INTERVAL=${ROTATE_INTERVAL:-3600}  # detik per putaran penuh (semua node)
+MAX_RETRY=${MAX_RETRY:-3}
+LOG=$POOL_DIR/warp-pool.log
+WARP_SVC=/bin/warp-svc
+WARP_CLI=/usr/bin/warp-cli
+MINIPROXY=${MINIPROXY:-/usr/local/lib/warp-pool/mini-proxy.py}
+MARK=0x30000
+RULE_PRIO=32762   # harus lebih kecil (lebih dulu) dari rule WARP (32763); WARP bisa re-add 32763 kapan saja
+
+log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
+
+# ---------- alamat ----------
+node_host_ip() { echo "172.19.$1.1"; }
+node_ip()      { echo "172.19.$1.2"; }
+node_port()    { echo 8888; }
+
+# ---------- netns + mount ns ----------
+ns_alive() { ip netns list 2>/dev/null | awk '{print $1}' | grep -qx "warp-pool-n$1"; }
+
+# node_exec N CMD [args...] : jalankan CMD di netns node N + mount-namespace
+# dengan state/run/log WARP di-bind ke /var/lib/warp-pool/nodeN/*
+node_exec() {
+  local n=$1; shift
+  local d=$POOL_DIR/node$n
+  ip netns exec "warp-pool-n$n" unshare -m bash -c '
+    d="$1"; shift
+    mount --bind "$d/state" /var/lib/cloudflare-warp 2>/dev/null
+    mount --bind "$d/run"   /run/cloudflare-warp 2>/dev/null
+    mount --bind "$d/log"   /var/log/cloudflare-warp 2>/dev/null
+    mount --bind "$d/resolv.conf" /etc/resolv.conf 2>/dev/null
+    exec "$@"
+  ' _ "$d" "$@"
+}
+
+# node_ns_exec N CMD [args...] : netns saja (tanpa mount ns) — untuk mini-proxy
+node_ns_exec() {
+  local n=$1; shift
+  ip netns exec "warp-pool-n$n" "$@"
+}
+
+setup_node_net() {
+  local n=$1 ns=warp-pool-n$n
+  if ! ns_alive $n; then
+    ip netns add $ns || return 1
+  fi
+  if ! ip link show veth-h$n >/dev/null 2>&1; then
+    ip link add veth-h$n type veth peer name veth-n$n || return 1
+    ip link set veth-n$n netns $ns || return 1
+    ip addr add "$(node_host_ip $n)"/24 dev veth-h$n || return 1
+    ip link set veth-h$n up || return 1
+    ip netns exec $ns ip addr add "$(node_ip $n)"/24 dev veth-n$n || return 1
+    ip netns exec $ns ip link set veth-n$n up || return 1
+    log "node$n: netns + veth dibuat (172.19.$n.1 <-> 172.19.$n.2)"
+  fi
+  ip netns exec $ns ip link set lo up 2>/dev/null
+  ip netns exec $ns ip route replace default via "$(node_host_ip $n)" 2>/dev/null
+  return 0
+}
+
+# ---------- proses di node ----------
+# pgrep melihat /proc global (semua netns), jadi identifikasi netns per-PID
+# (file /run/netns/* itu bind-mount, BUKAN symlink — readlink-nya kosong)
+pid_in_node() {
+  [ "$(ip netns identify "$1" 2>/dev/null)" = "warp-pool-n$2" ]
+}
+
+svc_running() {
+  local pid
+  for pid in $(pgrep -x warp-svc 2>/dev/null); do
+    pid_in_node "$pid" "$1" && return 0
+  done
+  return 1
+}
+
+kill_svc() {
+  local pid
+  for pid in $(pgrep -x warp-svc 2>/dev/null); do
+    pid_in_node "$pid" "$1" && kill "$pid" 2>/dev/null
+  done
+}
+
+proxy_running() {
+  local pid
+  for pid in $(pgrep -f 'mini-proxy[.]py' 2>/dev/null); do
+    pid_in_node "$pid" "$1" && return 0
+  done
+  return 1
+}
+
+start_svc() {
+  local n=$1
+  svc_running $n && return 0
+  ip netns exec "warp-pool-n$n" unshare -m setsid bash -c '
+    d="$1"
+    mount --bind "$d/state" /var/lib/cloudflare-warp 2>/dev/null
+    mount --bind "$d/run"   /run/cloudflare-warp 2>/dev/null
+    mount --bind "$d/log"   /var/log/cloudflare-warp 2>/dev/null
+    mount --bind "$d/resolv.conf" /etc/resolv.conf 2>/dev/null
+    exec /bin/warp-svc >> "$d/warp-svc.out" 2>&1
+  ' _ "$POOL_DIR/node$n" &
+  disown
+  local i
+  for i in $(seq 1 10); do
+    svc_running $n && break
+    sleep 1
+  done
+  if ! svc_running $n; then
+    log "node$n: warp-svc TIDAK jalan (cek $POOL_DIR/node$n/warp-svc.out)"
+    return 1
+  fi
+  # Tunggu daemon benar-benar siap. Boot race: proses warp-svc sudah ada tapi
+  # socket /run/cloudflare-warp/warp_service belum listen, sehingga
+  # "registration new" gagal "Connection refused" dan node flapping sampai tick rotate.
+  for i in $(seq 1 30); do
+    if node_exec $n $WARP_CLI --accept-tos status 2>&1 | grep -qiE 'Connected|Disconnected|Registration Missing|Invalid'; then
+      log "node$n: warp-svc jalan (daemon siap, ${i}s)"
+      return 0
+    fi
+    sleep 1
+  done
+  log "node$n: daemon WARP tidak menjawab setelah 30s"
+  return 1
+}
+
+start_proxy() {
+  local n=$1
+  proxy_running $n && return 0
+  node_ns_exec $n setsid python3 "$MINIPROXY" --listen "$(node_ip $n):$(node_port $n)" \
+    >> "$POOL_DIR/node$n/mini-proxy.log" 2>&1 &
+  disown
+  sleep 1
+  proxy_running $n && log "node$n: mini-proxy listen $(node_ip $n):$(node_port $n)"
+}
+
+# ---------- status ----------
+node_status() { node_exec "$1" $WARP_CLI --accept-tos status 2>&1 | head -2 | tr '\n' ' '; }
+# tanpa -6: koneksi ke proxy tetap IPv4; proxy yang resolve+prefer AAAA untuk tujuan
+node_egress4() { curl -s -m 8 -x "http://$(node_ip $1):$(node_port $1)" https://api.ipify.org; }
+node_egress6() { curl -s -m 12 -x "http://$(node_ip $1):$(node_port $1)" https://v6.ident.me; }
+
+cmd_status() {
+  echo "=== warp-pool status ==="
+  local n
+  for n in $(seq 1 $NODES); do
+    local st e4 e6
+    st=$(node_status $n 2>/dev/null)
+    e4=$(node_egress4 $n 2>/dev/null)
+    e6=$(node_egress6 $n 2>/dev/null)
+    echo "node$n: ${st:-<netns mati>} | v4: ${e4:-?} | v6: ${e6:-?} | proxy: $(proxy_running $n && echo ok || echo mati)"
+  done
+  echo "=== ip rule anti-capture ==="
+  ip rule show | grep -E "^$RULE_PRIO" || echo "RULE TIDAK ADA"
+  echo "=== log terakhir ==="
+  tail -n 8 "$LOG" 2>/dev/null
+}
+
+# ---------- rotate ----------
+backup_state() {
+  local d=$POOL_DIR/node$1
+  rm -rf "$d/state.bak"
+  [ -d "$d/state" ] && cp -a "$d/state" "$d/state.bak"
+}
+
+restore_node() {
+  local n=$1 d=$POOL_DIR/node$n
+  log "node$n: PULIHKAN profil lama"
+  kill_svc $n
+  sleep 2
+  rm -rf "$d/state"
+  [ -d "$d/state.bak" ] && cp -a "$d/state.bak" "$d/state"
+  start_svc $n || return 1
+  node_exec $n $WARP_CLI --accept-tos mode warp >/dev/null 2>&1
+  node_exec $n $WARP_CLI --accept-tos connect >/dev/null 2>&1
+  local i
+  for i in $(seq 1 30); do
+    node_exec $n $WARP_CLI --accept-tos status 2>/dev/null | grep -q Connected && return 0
+    sleep 1
+  done
+  return 1
+}
+
+rotate_node() {
+  local n=$1
+  local old4 old6 new4 new6 i
+  old4=$(node_egress4 $n); old6=$(node_egress6 $n)
+  log "node$n: ROTATE mulai (v4 lama: ${old4:-none}, v6 lama: ${old6:-none})"
+
+  for i in $(seq 1 $MAX_RETRY); do
+    backup_state $n
+    node_exec $n $WARP_CLI --accept-tos disconnect >/dev/null 2>&1
+    node_exec $n $WARP_CLI --accept-tos registration delete >/dev/null 2>&1
+    if ! node_exec $n $WARP_CLI --accept-tos registration new >/dev/null 2>&1; then
+      log "node$n: registration new GAGAL (limit re-register?) — pulihkan"
+      restore_node $n
+      return 1
+    fi
+    node_exec $n $WARP_CLI --accept-tos mode warp >/dev/null 2>&1
+    node_exec $n $WARP_CLI --accept-tos connect >/dev/null 2>&1
+    local ok=0 j
+    for j in $(seq 1 45); do
+      node_exec $n $WARP_CLI --accept-tos status 2>/dev/null | grep -q Connected && { ok=1; break; }
+      sleep 1
+    done
+    [ $ok -eq 1 ] || { log "node$n: tidak connected setelah register"; continue; }
+
+    new4=$(node_egress4 $n); new6=$(node_egress6 $n)
+    log "node$n: v4 ${old4:-?}->${new4:-?}  v6 ${old6:-?}->${new6:-?}"
+    if { [ -n "$old4" ] && [ "$new4" != "$old4" ]; } || { [ -n "$old6" ] && [ "$new6" != "$old6" ]; }; then
+      log "node$n: ROTATE BERHASIL (coba $i/$MAX_RETRY)"
+      return 0
+    fi
+    log "node$n: IP belum berubah, retry $i/$MAX_RETRY"
+  done
+  log "node$n: ROTATE GAGAL mengubah IP"
+  return 1
+}
+
+cmd_rotate() {
+  local n=${1:-}
+  if [ -z "$n" ]; then
+    for n in $(seq 1 $NODES); do
+      rotate_node $n
+      sleep 5
+    done
+  else
+    rotate_node $n
+  fi
+}
+
+# ---------- setup ----------
+host_rules() {
+  # MASQUERADE untuk subnet pool (perlu di-re-add; bisa hilang setelah perubahan docker)
+  iptables -t nat -C POSTROUTING -s 172.19.0.0/16 -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -A POSTROUTING -s 172.19.0.0/16 -j MASQUERADE
+  # mark traffic pool di PREROUTING (WAJIB sebelum routing decision; FORWARD terlambat)
+  iptables -t mangle -C PREROUTING -s 172.19.0.0/16 -j MARK --set-mark $MARK 2>/dev/null || \
+    iptables -t mangle -A PREROUTING -s 172.19.0.0/16 -j MARK --set-mark $MARK
+  # bersihkan rule lama di FORWARD (sisa versi awal)
+  iptables -t mangle -D FORWARD -s 172.19.0.0/16 -j MARK --set-xmark 0x30000/0xffffffff 2>/dev/null
+  iptables -t mangle -D FORWARD -s 172.19.0.0/16 -j MARK --set-mark 0x30000 2>/dev/null
+  # ip rule: traffic ber-mark -> tabel main (bypass tabel WARP host).
+  # Prio 32762: selalu di atas rule WARP (32763) walau WARP re-add.
+  ip rule show | grep -q "^$RULE_PRIO:" || \
+    ip rule add priority $RULE_PRIO from all fwmark $MARK lookup main
+}
+
+setup_node() {
+  local n=$1
+  setup_node_net $n || return 1
+  local d=$POOL_DIR/node$n
+  mkdir -p "$d/state" "$d/run" "$d/log"
+  [ -f "$d/resolv.conf" ] || printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$d/resolv.conf"
+  start_svc $n || return 1
+  # register bila belum ada profil; "Old registration is still around" = sudah ada, OK
+  local regout
+  regout=$(node_exec $n $WARP_CLI --accept-tos registration show 2>&1)
+  if ! echo "$regout" | grep -qi 'device'; then
+    sleep 3
+    regout=$(node_exec $n $WARP_CLI --accept-tos registration show 2>&1)
+  fi
+  if ! echo "$regout" | grep -qi 'device'; then
+    log "node$n: register profil baru..."
+    local attempt
+    for attempt in 1 2 3; do
+      regout=$(node_exec $n $WARP_CLI --accept-tos registration new 2>&1)
+      if echo "$regout" | grep -q Success || echo "$regout" | grep -qi 'old registration'; then
+        break
+      fi
+      log "node$n: register gagal (coba $attempt/3): $(echo "$regout" | head -n 1)"
+      sleep 5
+    done
+    if ! { echo "$regout" | grep -q Success || echo "$regout" | grep -qi 'old registration'; }; then
+      log "node$n: register GAGAL final: $regout"
+      return 1
+    fi
+  fi
+  node_exec $n $WARP_CLI --accept-tos mode warp >/dev/null 2>&1
+  node_exec $n $WARP_CLI --accept-tos connect >/dev/null 2>&1
+  local i
+  for i in $(seq 1 45); do
+    node_exec $n $WARP_CLI --accept-tos status 2>/dev/null | grep -q Connected && break
+    sleep 1
+  done
+  start_proxy $n
+  return 0
+}
+
+cmd_setup() {
+  host_rules
+  local n
+  for n in $(seq 1 $NODES); do
+    setup_node $n || log "node$n: setup gagal (lanjut ke node berikutnya)"
+    sleep 3
+  done
+  cmd_status
+}
+
+cmd_stop() {
+  local n pid
+  for n in $(seq 1 $NODES); do
+    kill_svc $n
+    for pid in $(pgrep -f 'mini-proxy[.]py' 2>/dev/null); do
+      pid_in_node "$pid" "$n" && kill "$pid" 2>/dev/null
+    done
+  done
+  log "pool dihentikan (netns tetap ada)"
+}
+
+# ---------- loop (dijalankan systemd) ----------
+cmd_loop() {
+  log "LOOP mulai: nodes=$NODES interval=${ROTATE_INTERVAL}s"
+  host_rules
+  local n
+  for n in $(seq 1 $NODES); do
+    setup_node $n || true
+    sleep 3
+  done
+  # stagger: node N terakhir paling dekat jatuh tempo
+  declare -A last_rot
+  declare -A disconn
+  local now
+  now=$(date +%s)
+  for n in $(seq 1 $NODES); do
+    last_rot[$n]=$(( now - (n - 1) * ROTATE_INTERVAL / NODES ))
+  done
+  local tick=0
+  while :; do
+    tick=$((tick + 1))
+    now=$(date +%s)
+    # health check tiap 30 tick (~5 menit dengan sleep 10)
+    if [ $((tick % 30)) -eq 1 ]; then
+      for n in $(seq 1 $NODES); do
+        if ! svc_running $n; then
+          log "node$n: warp-svc mati, start ulang"
+          setup_node $n || true
+        elif node_exec $n $WARP_CLI --accept-tos status 2>/dev/null | grep -q 'Registration Missing'; then
+          log "node$n: registration hilang, setup ulang"
+          setup_node $n || true
+        elif ! node_exec $n $WARP_CLI --accept-tos status 2>/dev/null | grep -q Connected; then
+          disconn[$n]=$(( ${disconn[$n]:-0} + 1 ))
+          if [ "${disconn[$n]}" -ge 3 ]; then
+            log "node$n: disconnected ${disconn[$n]}x berturut-turut, paksa re-register"
+            disconn[$n]=0
+            rotate_node $n
+            last_rot[$n]=$(date +%s)
+          else
+            log "node$n: disconnected, reconnect (${disconn[$n]}/3)"
+            node_exec $n $WARP_CLI --accept-tos connect >/dev/null 2>&1
+          fi
+        else
+          disconn[$n]=0
+        fi
+        proxy_running $n || start_proxy $n
+      done
+    fi
+    # rotasi round-robin: 1 node per tick, jatuh tempo tiap ROTATE_INTERVAL
+    local target=$(( (tick - 1) % NODES + 1 ))
+    if [ $(( now - ${last_rot[$target]} )) -ge $ROTATE_INTERVAL ]; then
+      last_rot[$target]=$now
+      rotate_node $target
+    fi
+    sleep 10
+  done
+}
+
+case "${1:-status}" in
+  setup)  cmd_setup ;;
+  status) cmd_status ;;
+  rotate) cmd_rotate "${2:-}" ;;
+  loop)   cmd_loop ;;
+  stop)   cmd_stop ;;
+  *) echo "pakai: $0 {setup|status|rotate [N]|loop|stop}" >&2; exit 1 ;;
+esac

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "9router": {
+      "name": "9Router",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["NINEROUTER_API_KEY"],
+      "settings": {
+        "baseURL": "http://SERVER_IP:20128/v1"
+      },
+      "models": {
+        "oc2/deepseek-v4.1-flash-free": { "name": "DeepSeek V4.1 Flash (free)" },
+        "oc2/mimo-v2.6-flash-free": { "name": "MiMo v2.6 Flash (free)" },
+        "oc2/big-pickle": { "name": "Big Pickle (free)" }
+      }
+    }
+  },
+  "model": "9router/oc2/deepseek-v4.1-flash-free"
+}
